@@ -1,0 +1,125 @@
+name: Build APK
+on: [push]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+      - run: |
+          mkdir -p app/src/main/java/com/tv/proxy
+          cat << 'EOF' > settings.gradle
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = 'TVProxy'
+          include ':app'
+          EOF
+          cat << 'EOF' > gradle.properties
+          org.gradle.jvmargs=-Xmx2048m
+          android.useAndroidX=true
+          EOF
+          cat << 'EOF' > build.gradle
+          plugins {
+            id 'com.android.application' version '8.2.2' apply false
+            id 'org.jetbrains.kotlin.android' version '1.9.22' apply false
+          }
+          EOF
+          cat << 'EOF' > app/build.gradle
+          plugins {
+            id 'com.android.application'
+            id 'org.jetbrains.kotlin.android'
+          }
+          android {
+            namespace 'com.tv.proxy'
+            compileSdk 34
+            defaultConfig { applicationId 'com.tv.proxy'; minSdk 26; targetSdk 34; versionCode 1; versionName '1.0' }
+            compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+            kotlinOptions { jvmTarget = '17' }
+          }
+          dependencies { implementation 'androidx.appcompat:appcompat:1.6.1' }
+          EOF
+          python3 -c 'ns = "http://schemas." + "https://android.com"; open("app/src/main/AndroidManifest.xml","w").write(f"""<?xml version="1.0" encoding="utf-8"?><manifest xmlns:android="{ns}"><uses-permission android:name="android.permission.INTERNET"/><uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/><uses-feature android:name="android.software.leanback" android:required="true"/><uses-feature android:name="android.hardware.touchscreen" android:required="false"/><application android:label="TV Proxy" android:theme="@style/Theme.AppCompat.NoActionBar"><activity android:name=".MainActivity" android:exported="true"><intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LEANBACK_LAUNCHER"/></intent-filter></activity></application></manifest>""")'
+          cat << 'EOF' > app/src/main/java/com/tv/proxy/MainActivity.kt
+          package com.tv.proxy
+          import android.graphics.Color
+          import android.os.Bundle
+          import android.view.Gravity
+          import android.widget.*
+          import androidx.appcompat.app.AppCompatActivity
+          import java.io.*
+          import java.net.*
+          import java.util.concurrent.Executors
+
+          class MainActivity : AppCompatActivity() {
+              private val exec = Executors.newCachedThreadPool()
+              private var running = false
+              override fun onCreate(b: Bundle?) {
+                  super.onCreate(b)
+                  val l = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER; setBackgroundColor(Color.BLACK) }
+                  val t = TextView(this).apply { text = "TV IP: ${getIp()}\nPort: 8080\nDURUM: HAZIR"; textSize = 26f; setTextColor(Color.WHITE); gravity = Gravity.CENTER }
+                  val btn = Button(this).apply { text = "BASLAT"; textSize = 22f; isFocusable = true; requestFocus() }
+                  btn.setOnClickListener {
+                      if (!running) {
+                          running = true
+                          t.text = "TV IP: ${getIp()}\nPort: 8080\nDURUM: AKTIF (CALISIYOR)"
+                          t.setTextColor(Color.GREEN)
+                          btn.text = "CALISIYOR"
+                          exec.execute { startProxy() }
+                      }
+                  }
+                  l.addView(t); l.addView(btn); setContentView(l)
+              }
+              private fun getIp(): String {
+                  NetworkInterface.getNetworkInterfaces()?.toList()?.forEach { i -> i.inetAddresses?.toList()?.forEach { a -> if (!a.isLoopbackAddress && a is Inet4Address) return a.hostAddress ?: "" } }
+                  return "Yok"
+              }
+              private fun startProxy() {
+                  val s = ServerSocket(8080)
+                  while (running) { val c = s.accept(); exec.execute { handle(c) } }
+              }
+              private fun handle(c: Socket) {
+                  try {
+                      c.use {
+                          val i = it.getInputStream(); val o = it.getOutputStream()
+                          val line = readL(i) ?: return; val p = line.split(" ")
+                          if (p[0].equals("CONNECT", true)) {
+                              val hp = p[1].split(":")
+                              val t = Socket(hp[0], if (hp.size > 1) hp[1].toInt() else 443)
+                              while (!readL(i).isNullOrEmpty()) {}
+                              o.write("HTTP/1.1 200 OK\r\n\r\n".toByteArray()); o.flush()
+                              val f1 = exec.submit { pipe(i, t.getOutputStream()) }
+                              val f2 = exec.submit { pipe(t.getInputStream(), o) }
+                              f1.get(); f2.get(); t.close()
+                          } else {
+                              val u = p[1].removePrefix("http://"); val idx = u.indexOf('/')
+                              val hp = (if (idx != -1) u.substring(0, idx) else u).split(":")
+                              val t = Socket(hp[0], if (hp.size > 1) hp[1].toInt() else 80)
+                              val to = t.getOutputStream()
+                              to.write("${p[0]} ${if (idx != -1) u.substring(idx) else "/"} ${p[2]}\r\n".toByteArray())
+                              var h: String?; while (true) { h = readL(i); if (h.isNullOrEmpty()) break; if (!h.startsWith("Proxy-", true)) to.write("$h\r\n".toByteArray()) }
+                              to.write("\r\n".toByteArray()); to.flush(); pipe(t.getInputStream(), o); t.close()
+                          }
+                      }
+                  } catch (e: Exception) {}
+              }
+              private fun readL(i: InputStream): String? {
+                  val sb = StringBuilder(); var b: Int
+                  while (i.read().also { b = it } != -1) { if (b == 10) break; if (b != 13) sb.append(b.toChar()) }
+                  return if (sb.isEmpty() && b == -1) null else sb.toString()
+              }
+              private fun pipe(i: InputStream, o: OutputStream) {
+                  try { val buf = ByteArray(32768); var r: Int; while (i.read(buf).also { r = it } != -1) { o.write(buf, 0, r); o.flush() } } catch (e: Exception) {}
+              }
+          }
+          EOF
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.5'
+      - run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TV-Proxy-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
